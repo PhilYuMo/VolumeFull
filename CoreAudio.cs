@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace VolumeCtrlLite
@@ -229,20 +230,41 @@ namespace VolumeCtrlLite
 
     internal static class Combase
     {
-        [DllImport("combase.dll", PreserveSig = false)]
-        public static extern void RoGetActivationFactory(
-            [MarshalAs(UnmanagedType.HString)] string activatableClassId,
-            [In] ref Guid iid,
-            [Out, MarshalAs(UnmanagedType.IInspectable)] out Object factory);
-
-        [DllImport("combase.dll", PreserveSig = false)]
-        public static extern void WindowsCreateString(
+        // .NET 8（CoreCLR）不支持 [MarshalAs(UnmanagedType.HString)] 的 P/Invoke 封送（调用会抛
+        // MarshalDirectiveException），因此 HSTRING 一律用 IntPtr 手动创建/释放。
+        [DllImport("combase.dll", PreserveSig = true)]
+        public static extern int WindowsCreateString(
             [MarshalAs(UnmanagedType.LPWStr)] string src,
-            [In] uint length,
-            [Out] out IntPtr hstring);
+            uint length,
+            out IntPtr hstring);
 
-        [DllImport("combase.dll", PreserveSig = false)]
-        public static extern void WindowsDeleteString(IntPtr hstring);
+        [DllImport("combase.dll", PreserveSig = true)]
+        public static extern int WindowsDeleteString(IntPtr hstring);
+
+        [DllImport("combase.dll", PreserveSig = true)]
+        public static extern IntPtr WindowsGetStringRawBuffer(IntPtr hstring, out uint length);
+
+        [DllImport("combase.dll", PreserveSig = true)]
+        public static extern int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);
+
+        [DllImport("AudioSes.dll", EntryPoint = "DllGetActivationFactory")]
+        public static extern int DllGetActivationFactory(IntPtr activatableClassId, out IntPtr factory);
+
+        public static IntPtr CreateString(string s)
+        {
+            if (s == null) return IntPtr.Zero;
+            IntPtr h;
+            int hr = WindowsCreateString(s, (uint)s.Length, out h);
+            return hr == 0 ? h : IntPtr.Zero;
+        }
+
+        public static string GetString(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return null;
+            uint len;
+            IntPtr p = WindowsGetStringRawBuffer(h, out len);
+            return p == IntPtr.Zero ? null : Marshal.PtrToStringUni(p, (int)len);
+        }
     }
 
     // IAudioPolicyConfigFactory（Win11 21H2+ 变体）。用 InterfaceIsIUnknown 时需补 IInspectable 的 3 个方法。
@@ -250,8 +272,11 @@ namespace VolumeCtrlLite
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IAudioPolicyConfigFactory21H2
     {
+        [PreserveSig]
         int GetIids(out uint iidCount, out IntPtr iids);
+        [PreserveSig]
         int GetRuntimeClassName(out IntPtr className);
+        [PreserveSig]
         int GetTrustLevel(out int trustLevel);
         int __incomplete__add_CtxVolumeChange();
         int __incomplete__remove_CtxVolumeChanged();
@@ -275,39 +300,181 @@ namespace VolumeCtrlLite
         [PreserveSig]
         int SetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, IntPtr deviceId);
         [PreserveSig]
-        int GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, [Out, MarshalAs(UnmanagedType.HString)] out string deviceId);
+        int GetPersistedDefaultAudioEndpoint(uint processId, EDataFlow flow, ERole role, out IntPtr deviceId);
         [PreserveSig]
         int ClearAllPersistedApplicationDefaultEndpoints();
     }
 
     internal static class AudioRouting
     {
-        private const string RenderToken = "\\\\?\\SWD#MMDEVAPI#";
-        private const string RenderInterface = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
-        private static IAudioPolicyConfigFactory21H2 _factory;
-        private static bool _failed;
+        // 按应用路由的内部工厂：Windows.Media.Internal.AudioPolicyConfig（AudioSes.dll）
+        private const string ClassId = "Windows.Media.Internal.AudioPolicyConfig";
+        private const string PolicyPrefix = "\\\\?\\SWD#MMDEVAPI#";
+        // 输出端点的 MMDEVAPI 接口类 GUID
+        private const string RenderSuffix = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        // 输入端点的 MMDEVAPI 接口类 GUID（与输出不同，用错会返回 E_INVALIDARG）
+        private const string CaptureSuffix = "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
+        // Win11 build 21390+ 的接口 IID（vtable：IUnknown 0-2、IInspectable 3-5、
+        // 19 个未使用方法 6-24、Set 25、Get 26、ClearAll 27）
+        private static readonly Guid IidWin11 = new Guid("ab3d4648-e242-459f-b02f-541c70306324");
+        private static readonly Guid IidIInspectable = new Guid("AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90");
 
-        private static IAudioPolicyConfigFactory21H2 GetFactory()
-        {
-            if (_factory != null || _failed) return _factory;
-            try
-            {
-                Guid iid = typeof(IAudioPolicyConfigFactory21H2).GUID;
-                object factory;
-                Combase.RoGetActivationFactory("Windows.Media.Internal.AudioPolicyConfig", ref iid, out factory);
-                _factory = factory as IAudioPolicyConfigFactory21H2;
-                if (_factory == null) _failed = true;
-            }
-            catch
-            {
-                _failed = true;
-            }
-            return _factory;
-        }
+        private static IAudioPolicyConfigFactory21H2 _factory;
+        private static string _lastError;
+        private static string _lastLogged;
+
+        private delegate int GetIidsDelegate(IntPtr thisPtr, out uint iidCount, out IntPtr iids);
+
+        /// <summary>最近一次路由初始化/写入失败的原因；成功后为 null。</summary>
+        public static string LastError { get { return _lastError; } }
 
         public static bool IsSupported
         {
             get { return GetFactory() != null; }
+        }
+
+        private static void Log(string message)
+        {
+            try
+            {
+                string dir = VolumeCtrlWpf.Config.ConfigDir;
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "routing.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        private static void Fail(string reason)
+        {
+            _lastError = reason;
+            // 同一原因只记一次，避免每次点击下拉都刷日志
+            if (_lastLogged != reason)
+            {
+                _lastLogged = reason;
+                Log(reason);
+            }
+        }
+
+        private static IAudioPolicyConfigFactory21H2 GetFactory()
+        {
+            if (_factory != null) return _factory;
+
+            IntPtr raw = IntPtr.Zero;
+            IntPtr classH = IntPtr.Zero;
+            try
+            {
+                classH = Combase.CreateString(ClassId);
+                if (classH == IntPtr.Zero)
+                {
+                    Fail("路由不可用：无法创建类名字符串");
+                    return null;
+                }
+
+                // 路线一：AudioSes.dll!DllGetActivationFactory
+                int hr = -1;
+                try { hr = Combase.DllGetActivationFactory(classH, out raw); }
+                catch (Exception ex) { Log("DllGetActivationFactory 不可用：" + ex.GetType().Name); hr = -1; raw = IntPtr.Zero; }
+
+                // 路线二：RoGetActivationFactory(IID_IInspectable)
+                if (hr != 0 || raw == IntPtr.Zero)
+                {
+                    Guid iidInspectable = IidIInspectable;
+                    int hr2 = Combase.RoGetActivationFactory(classH, ref iidInspectable, out raw);
+                    if (hr2 != 0 || raw == IntPtr.Zero)
+                    {
+                        Fail("路由不可用：激活 Factory 失败 hr=0x" + hr.ToString("X8") + "/0x" + hr2.ToString("X8"));
+                        return null;
+                    }
+                }
+
+                // 校验工厂暴露的接口 IID：只对已知 IID 按已知 vtable 布局调用，避免未知接口崩溃
+                IntPtr vtable = Marshal.ReadIntPtr(raw);
+                IntPtr getIidsPtr = Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size);
+                GetIidsDelegate getIids = (GetIidsDelegate)Marshal.GetDelegateForFunctionPointer(
+                    getIidsPtr, typeof(GetIidsDelegate));
+                uint iidCount = 0;
+                IntPtr iidsPtr = IntPtr.Zero;
+                try
+                {
+                    int hrIids = getIids(raw, out iidCount, out iidsPtr);
+                    if (hrIids != 0)
+                    {
+                        Fail("路由不可用：GetIids 失败 hr=0x" + hrIids.ToString("X8"));
+                        return null;
+                    }
+                    bool known = false;
+                    string listed = "";
+                    if (iidsPtr != IntPtr.Zero)
+                    {
+                        for (uint i = 0; i < iidCount; i++)
+                        {
+                            Guid g = (Guid)Marshal.PtrToStructure(IntPtr.Add(iidsPtr, (int)(i * 16)), typeof(Guid));
+                            if (listed.Length > 0) listed += ", ";
+                            listed += g.ToString();
+                            if (g == IidWin11) known = true;
+                        }
+                    }
+                    if (!known)
+                    {
+                        Fail("路由不可用：工厂无已知接口（IID: " + listed + "）");
+                        return null;
+                    }
+                }
+                finally
+                {
+                    if (iidsPtr != IntPtr.Zero) { try { Marshal.FreeCoTaskMem(iidsPtr); } catch { } }
+                }
+
+                Guid targetIid = IidWin11;
+                IntPtr iface;
+                int hrQi = Marshal.QueryInterface(raw, ref targetIid, out iface);
+                if (hrQi != 0 || iface == IntPtr.Zero)
+                {
+                    Fail("路由不可用：QueryInterface 被拒 hr=0x" + hrQi.ToString("X8"));
+                    return null;
+                }
+
+                object rcw = Marshal.GetObjectForIUnknown(iface);
+                _factory = rcw as IAudioPolicyConfigFactory21H2;
+                if (_factory == null)
+                {
+                    Fail("路由不可用：接口转换失败");
+                    return null;
+                }
+                _lastError = null;
+                Log("路由工厂就绪（IID: " + IidWin11 + "）");
+                return _factory;
+            }
+            catch (Exception ex)
+            {
+                Fail("路由不可用：" + ex.GetType().Name + ": " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                if (classH != IntPtr.Zero) { try { Combase.WindowsDeleteString(classH); } catch { } }
+                if (raw != IntPtr.Zero) { try { Marshal.Release(raw); } catch { } }
+            }
+        }
+
+        /// <summary>裸设备 ID 转系统策略设备 ID：已带 SWD 前缀的原样使用；空值表示恢复默认（NULL HSTRING）。</summary>
+        private static string ToPolicyId(string deviceId, EDataFlow flow)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return null;
+            if (deviceId.StartsWith("\\\\?\\", StringComparison.OrdinalIgnoreCase)) return deviceId;
+            return PolicyPrefix + deviceId + (flow == EDataFlow.eCapture ? CaptureSuffix : RenderSuffix);
+        }
+
+        /// <summary>系统策略设备 ID 转回裸设备 ID（与 IMMDevice.GetId 的返回值一致）。</summary>
+        private static string FromPolicyId(string policyId)
+        {
+            if (string.IsNullOrEmpty(policyId)) return null;
+            string id = policyId;
+            if (id.StartsWith(PolicyPrefix, StringComparison.OrdinalIgnoreCase)) id = id.Substring(PolicyPrefix.Length);
+            int idx = id.IndexOf('#');
+            if (idx >= 0) id = id.Substring(0, idx);
+            return string.IsNullOrEmpty(id) ? null : id;
         }
 
         /// <summary>把指定进程的音频会话固定到某个输出设备（不修改系统默认设备）。</summary>
@@ -316,31 +483,85 @@ namespace VolumeCtrlLite
             return SetAppDevice(processId, deviceId, EDataFlow.eRender);
         }
 
-        /// <summary>把指定进程的音频会话固定到某个设备；flow 为 eCapture 时改的是该应用的输入设备。</summary>
+        /// <summary>把指定进程的音频会话固定到某个设备；flow 为 eCapture 时改的是该应用的输入设备；deviceId 为空表示恢复默认。</summary>
         public static bool SetAppDevice(int processId, string deviceId, EDataFlow flow)
         {
             IAudioPolicyConfigFactory21H2 factory = GetFactory();
-            if (factory == null || processId <= 0) return false;
+            if (factory == null) return false;
+            if (processId <= 0) { Fail("设置路由失败：无效进程"); return false; }
+
             IntPtr hstring = IntPtr.Zero;
             try
             {
-                string full = RenderToken + deviceId + RenderInterface;
-                Combase.WindowsCreateString(full, (uint)full.Length, out hstring);
-                int hr = factory.SetPersistedDefaultAudioEndpoint((uint)processId, flow, ERole.eMultimedia, hstring);
-                factory.SetPersistedDefaultAudioEndpoint((uint)processId, flow, ERole.eConsole, hstring);
-                return hr == 0;
+                string policyId = ToPolicyId(deviceId, flow);
+                if (policyId != null)
+                {
+                    hstring = Combase.CreateString(policyId);
+                    if (hstring == IntPtr.Zero) { Fail("设置路由失败：无法创建设备 ID 字符串"); return false; }
+                }
+                // policyId == null（恢复默认）时刻意保持 hstring = IntPtr.Zero：
+                // SetPersistedDefaultAudioEndpoint 用 NULL HSTRING 表示清除该应用的持久化路由；
+                // 传空字符串会被当成无效设备 ID 返回 E_INVALIDARG，不要“优化”成 CreateString("")。
+
+                // 每应用路由按 role 分别存储，三个 role 必须一起设置
+                ERole[] roles = new ERole[] { ERole.eConsole, ERole.eMultimedia, ERole.eCommunications };
+                foreach (ERole role in roles)
+                {
+                    int hr = factory.SetPersistedDefaultAudioEndpoint((uint)processId, flow, role, hstring);
+                    if (hr != 0)
+                    {
+                        Fail("设置路由失败：pid=" + processId + " flow=" + flow + " role=" + role +
+                             " hr=0x" + hr.ToString("X8"));
+                        return false;
+                    }
+                }
+                _lastError = null;
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
+                Fail("设置路由异常：" + ex.GetType().Name + ": " + ex.Message);
                 return false;
             }
             finally
             {
-                if (hstring != IntPtr.Zero)
-                {
-                    try { Combase.WindowsDeleteString(hstring); } catch { }
-                }
+                if (hstring != IntPtr.Zero) { try { Combase.WindowsDeleteString(hstring); } catch { } }
             }
+        }
+
+        /// <summary>读取指定进程当前持久化的路由设备 ID（裸 ID）；未设置或失败时返回 null。</summary>
+        public static string GetAppDeviceId(int processId, EDataFlow flow)
+        {
+            IAudioPolicyConfigFactory21H2 factory = GetFactory();
+            if (factory == null || processId <= 0) return null;
+
+            IntPtr hstring = IntPtr.Zero;
+            try
+            {
+                int hr = factory.GetPersistedDefaultAudioEndpoint((uint)processId, flow, ERole.eMultimedia, out hstring);
+                if (hr != 0)
+                {
+                    Fail("读取路由失败：hr=0x" + hr.ToString("X8"));
+                    return null;
+                }
+                _lastError = null;
+                return FromPolicyId(Combase.GetString(hstring));
+            }
+            catch (Exception ex)
+            {
+                Fail("读取路由异常：" + ex.GetType().Name + ": " + ex.Message);
+                return null;
+            }
+            finally
+            {
+                if (hstring != IntPtr.Zero) { try { Combase.WindowsDeleteString(hstring); } catch { } }
+            }
+        }
+
+        /// <summary>恢复指定应用为跟随系统默认设备。</summary>
+        public static bool ResetAppDevice(int processId, EDataFlow flow)
+        {
+            return SetAppDevice(processId, null, flow);
         }
     }
 
@@ -358,6 +579,7 @@ namespace VolumeCtrlLite
         public string ProcessName;
         public int ProcessId;
         public bool IsSystemSounds;
+        public AudioSessionState State;
         public float Volume;
         public bool IsMuted;
         public ISimpleAudioVolume Control;
@@ -527,7 +749,8 @@ namespace VolumeCtrlLite
                         {
                             ctl = sessionEnum.GetSession(i);
                             if (ctl == null) continue;
-                            if (ctl.GetState() == AudioSessionState.Expired) continue;
+                            AudioSessionState state = ctl.GetState();
+                            if (state == AudioSessionState.Expired) continue;
 
                             IAudioSessionControl2 ctl2 = ctl as IAudioSessionControl2;
                             if (ctl2 == null) continue;
@@ -571,6 +794,7 @@ namespace VolumeCtrlLite
                             info.ProcessId = (int)pid;
                             info.ProcessName = procName;
                             info.IsSystemSounds = isSystemSounds;
+                            info.State = state;
                             info.Volume = level;
                             info.IsMuted = mute != 0;
                             info.Control = GetUniqueInterface<ISimpleAudioVolume>(ctl);

@@ -401,10 +401,16 @@ namespace VolumeCtrlWpf
             try { sessions = Audio.GetSessionsForDevice(card.DeviceId); }
             catch { return; }
 
+            // 同一进程可能注册多条会话：单次刷新内缓存一次路由查询，避免重复 COM 调用
+            Dictionary<int, string> routeCache = new Dictionary<int, string>();
+
             Dictionary<string, List<SessionInfo>> grouped = new Dictionary<string, List<SessionInfo>>();
             List<string> order = new List<string>();
             foreach (SessionInfo s in sessions)
             {
+                // 会话迁移到其它设备后旧设备上会残留 Inactive 会话，不显示在旧卡片
+                if (ShouldHideStaleSession(s, card.DeviceId, routeCache)) continue;
+
                 string k = SessionKey(s);
                 List<SessionInfo> bucket;
                 if (!grouped.TryGetValue(k, out bucket))
@@ -505,6 +511,40 @@ namespace VolumeCtrlWpf
             }
         }
 
+        /// <summary>
+        /// 会话已迁移到其它设备时，旧设备上会残留 Inactive 会话。若该应用有明确的持久化路由且路由设备
+        /// 不是当前卡片设备，则跳过该会话，避免应用同时出现在新旧两个设备卡片。
+        /// 系统声音（无真实进程）与跟随默认设备（路由为 null）保持原逻辑。
+        /// </summary>
+        private static bool ShouldHideStaleSession(SessionInfo s, string cardDeviceId, Dictionary<int, string> routeCache)
+        {
+            if (s == null || s.IsSystemSounds || s.ProcessId <= 0) return false;
+            if (s.State == AudioSessionState.Active) return false;
+            if (string.IsNullOrEmpty(cardDeviceId)) return false;
+
+            string routed;
+            if (!routeCache.TryGetValue(s.ProcessId, out routed))
+            {
+                routed = AudioRouting.GetAppDeviceId(s.ProcessId, EDataFlow.eRender);
+                routeCache[s.ProcessId] = routed;
+            }
+            if (string.IsNullOrEmpty(routed)) return false;   // 跟随默认设备：不过滤
+            return !string.Equals(routed, cardDeviceId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>把读回的裸设备 ID 匹配到当前设备列表；设备已移除等对不上时按默认设备处理（返回 null）。</summary>
+        private string MatchKnownDevice(string deviceId, bool input)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return null;
+            List<DeviceInfo> list = input ? _inputDevices : _devices;
+            if (list == null) return null;
+            foreach (DeviceInfo d in list)
+            {
+                if (string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase)) return d.Id;
+            }
+            return null;
+        }
+
         private AppRowUi CreateAppRow(DeviceCardUi card, string key, List<SessionInfo> group)
         {
             SessionInfo info = group[0];
@@ -516,6 +556,14 @@ namespace VolumeCtrlWpf
             FillRowSessions(row, group);
             // 系统声音没有真实进程：不可路由、不可锁定，也不显示展开徽章（参照同类音量工具的 AppOpens）
             bool canRoute = !string.IsNullOrEmpty(info.ProcessName);
+
+            // 建行时读一次系统当前持久化路由来初始化下拉显示：程序重启后按钮应显示实际生效的设备，
+            // 而不是「默认设备」。只在建行时调用，不进刷新热路径；对不上设备列表的 ID 按默认设备处理。
+            if (canRoute && info.ProcessId > 0)
+            {
+                row.DeviceId = MatchKnownDevice(AudioRouting.GetAppDeviceId(info.ProcessId, EDataFlow.eRender), false);
+                row.InputDeviceId = MatchKnownDevice(AudioRouting.GetAppDeviceId(info.ProcessId, EDataFlow.eCapture), true);
+            }
 
             Grid grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });

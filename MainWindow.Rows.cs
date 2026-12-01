@@ -20,31 +20,38 @@ namespace VolumeCtrlWpf
 {
     public partial class MainWindow : Window
     {
-        private static void SetRowDevice(AppRowUi row, string deviceId)
+        /// <summary>按应用设置输出设备；返回 false 表示系统拒绝写入，调用方负责回滚显示。</summary>
+        private static bool SetRowDevice(AppRowUi row, string deviceId)
         {
+            bool ok = true;
             if (row.ProcessIds.Count == 0)
             {
-                try { AudioRouting.SetAppDevice(row.ProcessId, deviceId); } catch { }
-                return;
+                if (row.ProcessId <= 0) return false;
+                try { ok = AudioRouting.SetAppDevice(row.ProcessId, deviceId); } catch { ok = false; }
+                return ok;
             }
             foreach (int pid in row.ProcessIds)
             {
-                try { AudioRouting.SetAppDevice(pid, deviceId); } catch { }
+                try { if (!AudioRouting.SetAppDevice(pid, deviceId)) ok = false; } catch { ok = false; }
             }
+            return ok;
         }
 
-        /// <summary>按应用设置输入设备（录音方向，同 Win11「音量合成器」的输入设备下拉）。</summary>
-        private static void SetRowInputDevice(AppRowUi row, string deviceId)
+        /// <summary>按应用设置输入设备（录音方向，同 Win11「音量合成器」的输入设备下拉）；返回 false 表示写入失败。</summary>
+        private static bool SetRowInputDevice(AppRowUi row, string deviceId)
         {
+            bool ok = true;
             if (row.ProcessIds.Count == 0)
             {
-                try { AudioRouting.SetAppDevice(row.ProcessId, deviceId, EDataFlow.eCapture); } catch { }
-                return;
+                if (row.ProcessId <= 0) return false;
+                try { ok = AudioRouting.SetAppDevice(row.ProcessId, deviceId, EDataFlow.eCapture); } catch { ok = false; }
+                return ok;
             }
             foreach (int pid in row.ProcessIds)
             {
-                try { AudioRouting.SetAppDevice(pid, deviceId, EDataFlow.eCapture); } catch { }
+                try { if (!AudioRouting.SetAppDevice(pid, deviceId, EDataFlow.eCapture)) ok = false; } catch { ok = false; }
             }
+            return ok;
         }
 
         private void UpdateAppRow(AppRowUi row, List<SessionInfo> group)
@@ -316,6 +323,16 @@ namespace VolumeCtrlWpf
         /// <summary>应用行的设备下拉：input=false 为输出设备，true 为输入设备（麦克风）。</summary>
         private void ShowDeviceMenu(AppRowUi row, Button anchor, bool input)
         {
+            // 系统路由能力不可用时，把原因显式挂在按钮提示上，避免再次静默失败
+            if (!AudioRouting.IsSupported)
+            {
+                anchor.ToolTip = "设备路由不可用：" + (AudioRouting.LastError ?? "系统不支持按应用切换音频设备");
+            }
+            else if (anchor.ToolTip != null)
+            {
+                anchor.ToolTip = null;
+            }
+
             List<DeviceInfo> devices = input ? _inputDevices : _devices;
             string selectedId = input ? row.InputDeviceId : row.DeviceId;
             DeviceInfo def = null;
@@ -361,15 +378,33 @@ namespace VolumeCtrlWpf
             {
                 if (input)
                 {
+                    string old = row.InputDeviceId;
                     row.InputDeviceId = null;
-                    SetRowInputDevice(row, null);
-                    if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                    if (SetRowInputDevice(row, null))
+                    {
+                        if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                    }
+                    else
+                    {
+                        row.InputDeviceId = old;
+                        if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                        ShowRoutingError("切换输入设备");
+                    }
                 }
                 else
                 {
+                    string old = row.DeviceId;
                     row.DeviceId = null;
-                    SetRowDevice(row, null);
-                    if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                    if (SetRowDevice(row, null))
+                    {
+                        if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                    }
+                    else
+                    {
+                        row.DeviceId = old;
+                        if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                        ShowRoutingError("切换输出设备");
+                    }
                 }
             }));
 
@@ -393,15 +428,33 @@ namespace VolumeCtrlWpf
                 {
                     if (input)
                     {
+                        string old = row.InputDeviceId;
                         row.InputDeviceId = captured.Id;
-                        SetRowInputDevice(row, captured.Id);
-                        if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                        if (SetRowInputDevice(row, captured.Id))
+                        {
+                            if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                        }
+                        else
+                        {
+                            row.InputDeviceId = old;
+                            if (row.InputButtonText != null) row.InputButtonText.Text = DeviceDisplayText(row, true);
+                            ShowRoutingError("切换输入设备");
+                        }
                     }
                     else
                     {
+                        string old = row.DeviceId;
                         row.DeviceId = captured.Id;
-                        SetRowDevice(row, captured.Id);
-                        if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                        if (SetRowDevice(row, captured.Id))
+                        {
+                            if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                        }
+                        else
+                        {
+                            row.DeviceId = old;
+                            if (row.DeviceButtonText != null) row.DeviceButtonText.Text = DeviceDisplayText(row, false);
+                            ShowRoutingError("切换输出设备");
+                        }
                     }
                 }));
             }
@@ -410,6 +463,25 @@ namespace VolumeCtrlWpf
             bd.Child = sv;
             pop.Child = bd;
             pop.IsOpen = true;
+        }
+
+        /// <summary>路由切换失败时的轻量提示：状态栏显示原因，5 秒后恢复常规状态。</summary>
+        private void ShowRoutingError(string action)
+        {
+            try
+            {
+                string err = AudioRouting.LastError;
+                StatusText.Text = action + "失败" + (string.IsNullOrEmpty(err) ? "" : "：" + err);
+                DispatcherTimer timer = new DispatcherTimer();
+                timer.Interval = TimeSpan.FromSeconds(5);
+                timer.Tick += delegate
+                {
+                    timer.Stop();
+                    try { RefreshAll(false); } catch { }
+                };
+                timer.Start();
+            }
+            catch { }
         }
 
         private Border MakeDeviceRow(UIElement content, Popup pop, Action action)
